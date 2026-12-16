@@ -8,6 +8,9 @@ import discord
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
+import asyncio
+
+import cogs.description
 from cogs.description import IMAGE_RULES, Description, image_attachments, is_addressed_to, prompt_from, split_reply
 from db import DatabaseService
 
@@ -32,7 +35,7 @@ def make_message(
         reference=SimpleNamespace(resolved=replied_to) if replied_to else None,
         reply=AsyncMock(),
         add_reaction=AsyncMock(),
-        channel=SimpleNamespace(typing=MagicMock()),
+        channel=SimpleNamespace(id=7, typing=MagicMock()),
     )
 
 
@@ -268,3 +271,57 @@ class AdminGateTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def make_talk_message(content, history=()):
+    async def history_fn(limit, before):
+        for item in history:
+            yield item
+
+    message = make_message(content)
+    message.clean_content = content
+    message.author.display_name = "Sam"
+    message.channel = SimpleNamespace(id=7, history=history_fn, send=AsyncMock())
+    return message
+
+
+def claude_says(cog, text):
+    cog.providers["claude"][0].messages.create.return_value.content = [SimpleNamespace(type="text", text=text)]
+
+
+class TalkModeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_answers_only_what_claude_judges_is_meant_for_it_even_with_descriptions_off(self):
+        cog, create = make_claude_cog()
+        cog.bot.user = SimpleNamespace(id=1, bot=True, display_name="Bot")
+        earlier = SimpleNamespace(author=cog.bot.user, clean_content="Hi there!")
+        ctx = SimpleNamespace(channel=SimpleNamespace(id=7), send=AsyncMock())
+        await cog.talktoclaude.callback(cog, ctx)
+
+        with patch("cogs.description.get_description_settings", AsyncMock(return_value={})):
+            question = make_talk_message("what's 2+2?", history=[earlier])
+            claude_says(cog, "4")
+            await cog.on_message(question)
+            chatter = make_talk_message("lol")
+            chatter.author.id = 10  # another user, so the cooldown doesn't apply
+            claude_says(cog, "SKIP")
+            await cog.on_message(chatter)
+
+        prompt = create.call_args_list[0].kwargs["messages"][0]["content"][-1]["text"]
+        self.assertIn("Bot (you): Hi there!", prompt)
+        self.assertIn("Sam: what's 2+2?", prompt)
+        self.assertEqual("4", question.reply.call_args.args[0])
+        chatter.reply.assert_not_called()
+
+        await cog.talktoclaude.callback(cog, ctx)
+        self.assertNotIn(7, cog.talk_timers)
+
+    async def test_stops_and_says_so_after_the_idle_timeout(self):
+        cog, _ = make_claude_cog()
+        channel = SimpleNamespace(id=7, send=AsyncMock())
+
+        with patch.object(cogs.description, "TALK_IDLE_SECONDS", 0.01):
+            await cog.talktoclaude.callback(cog, SimpleNamespace(channel=channel, send=AsyncMock()))
+            await asyncio.sleep(0.05)
+
+        self.assertNotIn(7, cog.talk_timers)
+        self.assertIn("stopped", channel.send.call_args.args[0])

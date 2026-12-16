@@ -52,6 +52,7 @@ If `DESCRIPTION_IMAGE_PROMPT` is set, the bot also replies to every message with
 - `!description on`, `!description off`: turn them on or off. They are off in every server until an admin turns them on.
 - `!description model`: show the model this server uses.
 - `!description model claude`, `!description model gemini`: switch models. Servers that haven't picked one use Claude when it is set up.
+- `!talktoclaude`: talk mode for the current channel, separate from the toggle above. Claude reads the last 30 messages of the channel for context and answers any message meant for it, no @mention needed, and stays quiet otherwise. It stops after 30 minutes without messages, or run it again to stop. Each message in the channel costs one Claude request while it is on.
 
 On Google's free tier, people at Google may read prompts, images, and replies, and Google uses them to improve its products. Google's terms also require a paid key if the bot serves people in the EEA, the UK, or Switzerland. See the [Gemini API terms](https://ai.google.dev/gemini-api/terms).
 

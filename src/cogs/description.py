@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import os
 import re
@@ -35,6 +36,15 @@ IMAGE_RULES = {
     ),
 }
 PROVIDER_NAMES = {"claude": "Claude", "gemini": "Gemini"}
+TALK_IDLE_SECONDS = 30 * 60
+TALK_HISTORY_LIMIT = 30
+SKIP_REPLY = "SKIP"
+TALK_INSTRUCTION = SYSTEM_INSTRUCTION + (
+    " You are watching a channel and are shown its recent messages. Answer the latest message only if it is"
+    " talking to you: it names or mentions you, asks the chatbot something, or continues a conversation with you."
+    f" Otherwise reply with exactly {SKIP_REPLY} and nothing else."
+)
+HOURGLASS = "\N{HOURGLASS WITH FLOWING SAND}"
 
 logger = get_logger()
 
@@ -90,13 +100,15 @@ class Description(commands.Cog):
         self.cooldowns = commands.CooldownMapping.from_cooldown(
             1, COOLDOWN_SECONDS, commands.BucketType.user
         )
+        # shortcut: talk mode lives in memory and ends on restart; persist it if that matters.
+        self.talk_timers: dict[int, asyncio.TimerHandle] = {}
         apply_parameter_descriptions(self)
 
     def provider_for(self, settings: dict) -> str:
         chosen = settings.get("provider")
         return chosen if chosen in self.providers else next(iter(self.providers))
 
-    async def ask_claude(self, prompt: str, images: list) -> str:
+    async def ask_claude(self, prompt: str, images: list, system: str = SYSTEM_INSTRUCTION) -> str:
         client, model = self.providers["claude"]
         content = [
             {
@@ -113,7 +125,7 @@ class Description(commands.Cog):
         response = await client.messages.create(
             model=model,
             max_tokens=16000,
-            system=SYSTEM_INSTRUCTION,
+            system=system,
             output_config={"effort": self.claude_effort},
             messages=[{"role": "user", "content": content}],
         )
@@ -140,6 +152,9 @@ class Description(commands.Cog):
     async def on_message(self, message):
         if message.author.bot or message.guild is None:
             return
+        if message.channel.id in self.talk_timers:
+            await self._talk(message)
+            return
         addressed = is_addressed_to(message, self.bot.user)
         if not addressed and not (self.image_prompt and message.attachments):
             return
@@ -156,7 +171,7 @@ class Description(commands.Cog):
 
         # API keys are rate limited; react instead of replying so spam doesn't make the bot spam too.
         if self.cooldowns.update_rate_limit(message):
-            await message.add_reaction("\N{HOURGLASS WITH FLOWING SAND}")
+            await message.add_reaction(HOURGLASS)
             return
         if images:
             prompt = self.image_prompt
@@ -180,12 +195,83 @@ class Description(commands.Cog):
                     reply = f"{name} is rate limited right now. Try again in a minute."
                 else:
                     reply = f"{name} couldn't answer right now. Try again later."
+        await self._send_reply(message, reply)
 
+    async def _send_reply(self, message, reply: str):
         for chunk in split_reply(reply):
             # Model output is untrusted text, so it must never ping @everyone, roles, or users.
             await message.reply(
                 chunk, mention_author=False, allowed_mentions=discord.AllowedMentions.none()
             )
+
+    def _keep_talking(self, channel):
+        """(Re)starts the idle timer that ends talk mode in this channel."""
+        handle = self.talk_timers.get(channel.id)
+        if handle:
+            handle.cancel()
+        self.talk_timers[channel.id] = asyncio.get_running_loop().call_later(
+            TALK_IDLE_SECONDS, lambda: asyncio.ensure_future(self._stop_talking(channel))
+        )
+
+    async def _stop_talking(self, channel):
+        self.talk_timers.pop(channel.id, None)
+        await channel.send("No messages for 30 minutes, so I've stopped talking here. Use !talktoclaude to start again.")
+
+    def _transcript_line(self, message) -> str:
+        you = " (you)" if message.author == self.bot.user else ""
+        return f"{message.author.display_name}{you}: {message.clean_content}"
+
+    async def _talk(self, message):
+        """Talk mode: Claude reads the recent chat and answers only messages meant for it."""
+        self._keep_talking(message.channel)
+        if (await self.bot.get_context(message)).valid:
+            return
+        addressed = is_addressed_to(message, self.bot.user)
+        if self.cooldowns.update_rate_limit(message):
+            if addressed:
+                await message.add_reaction(HOURGLASS)
+            return
+        earlier = [m async for m in message.channel.history(limit=TALK_HISTORY_LIMIT, before=message)]
+        lines = "\n".join(self._transcript_line(m) for m in reversed(earlier))
+        prompt = (
+            f"You are {self.bot.user.display_name}. Recent messages, oldest first:\n{lines}\n\n"
+            f"Latest message:\n{self._transcript_line(message)}"
+        )
+        images = image_attachments(message.attachments, *IMAGE_RULES["claude"])
+        try:
+            reply = await self.ask_claude(prompt, images, TALK_INSTRUCTION)
+        except Exception as e:
+            logger.error(f"Claude talk request failed in guild {message.guild.id}: {e}")
+            if addressed:
+                await message.reply("Claude couldn't answer right now. Try again later.", mention_author=False)
+            return
+        if reply.strip() and reply.strip() != SKIP_REPLY:
+            await self._send_reply(message, reply)
+
+    @commands.command(
+        name="talktoclaude",
+        help="Claude watches this channel and answers anyone talking to it, no @mention needed. "
+        "Stops after 30 minutes without messages, or run it again to stop.\nUsage: !talktoclaude",
+    )
+    @commands.guild_only()
+    async def talktoclaude(self, ctx):
+        if "claude" not in self.providers:
+            await ctx.send("Claude isn't set up on this bot. Add ANTHROPIC_API_KEY to .env.")
+            return
+        handle = self.talk_timers.pop(ctx.channel.id, None)
+        if handle:
+            handle.cancel()
+            await ctx.send("Stopped talking in this channel.")
+            return
+        self._keep_talking(ctx.channel)
+        await ctx.send(
+            "I'm listening in this channel; talk to me and I'll answer. "
+            "I'll stop after 30 minutes with no messages, or run !talktoclaude again to stop now."
+        )
+
+    def cog_unload(self):
+        for handle in self.talk_timers.values():
+            handle.cancel()
 
     @describe_parameters(state="on or off. Leave it out to show the current setting.")
     @commands.group(
