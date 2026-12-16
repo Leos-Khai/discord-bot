@@ -5,7 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from guild_command_access import GuildCommandChannelAccess
-from tts import DEFAULT_TTS_VOICE, SpeakerIntroductions, TtsPreferences, TtsQueue
+from tts import DEFAULT_TTS_VOICE, SpeakerIntroductions, TtsPreferences, TtsQueue, match_voices, speakable
 
 
 class FakePreferencesStore:
@@ -29,11 +29,32 @@ class TtsPreferencesTests(unittest.IsolatedAsyncioTestCase):
         preferences = TtsPreferences(FakePreferencesStore())
 
         self.assertEqual(DEFAULT_TTS_VOICE, await preferences.voice_for("guild-1", "user-1"))
+        self.assertIsNone(await preferences.selected_voice("guild-1", "user-1"))
 
         await preferences.set_voice("guild-1", "user-1", "en-GB-SoniaNeural")
 
         self.assertEqual("en-GB-SoniaNeural", await preferences.voice_for("guild-1", "user-1"))
+        self.assertEqual("en-GB-SoniaNeural", await preferences.selected_voice("guild-1", "user-1"))
         self.assertEqual(DEFAULT_TTS_VOICE, await preferences.voice_for("guild-2", "user-1"))
+
+
+class MatchVoicesTests(unittest.TestCase):
+    def test_exact_id_wins_otherwise_every_partial_match_is_returned(self):
+        names = ["en-GB-RyanNeural", "en-US-AriaNeural", "en-US-AriaMultilingualNeural"]
+
+        self.assertEqual(["en-GB-RyanNeural"], match_voices(names, "ryan"))
+        self.assertEqual(["en-US-AriaNeural"], match_voices(names, "EN-us-arianeural"))
+        self.assertEqual(["en-US-AriaNeural", "en-US-AriaMultilingualNeural"], match_voices(names, "aria"))
+        self.assertEqual([], match_voices(names, "zzz"))
+        self.assertEqual([], match_voices(names, "  "))
+
+
+class SpeakableTests(unittest.TestCase):
+    def test_punctuation_only_and_blank_messages_are_not_speakable(self):
+        for message in ["?", "...", " - ", "？！", "…", ":)", ""]:
+            self.assertFalse(speakable(message), message)
+        for message in ["ok?", "😂", "<:kek:123>", "7"]:
+            self.assertTrue(speakable(message), message)
 
 
 class SpeakerIntroductionsTests(unittest.TestCase):

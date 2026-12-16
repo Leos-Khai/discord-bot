@@ -20,8 +20,8 @@ Music and TTS commands are hybrid: they work with the prefix (`!play`) and as sl
 - `!tts <message>`: speak a message in your voice channel. It plays over any music without stopping it. Messages queue up and are read in order, starting with the sender's name unless they were the last one heard within 10 seconds.
 - `!ttsmode`: toggle speaking every message people send in this channel. The bot only replies if a message can't be spoken. Resets when the bot restarts.
 - `!ttsstop`: stop the message being spoken and clear the TTS queue.
-- `!listvoice [language]`: list available voices, optionally filtered by language (`en`, `en-GB`).
-- `!setttsvoice <voice>`: choose your voice for this server, using an ID from `!listvoice`.
+- `!listvoice [language]`: list available voices, optionally filtered by language (`en`, `en-GB`). Shows your selected voice first, if you picked one.
+- `!setvoice <voice>`: choose your voice for this server by full ID or part of one (`jenny`). If several match, react to pick one.
 
 ### Command channels (admin)
 Music and TTS commands only work in the text channels you allow. Until you add at least one channel, both are turned off.

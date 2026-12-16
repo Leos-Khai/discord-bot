@@ -2,9 +2,7 @@ from __future__ import annotations
 
 from array import array
 import asyncio
-import os
-from pathlib import Path
-import tempfile
+import queue
 import threading
 from typing import Callable, Optional, Protocol
 
@@ -26,10 +24,41 @@ FFMPEG_OPTIONS = {
 }
 
 
-class _TemporaryAudioSource(discord.AudioSource):
-    def __init__(self, source: discord.AudioSource, filename: str):
+class _AudioPipe:
+    """File-like stdin for ffmpeg: its writer thread blocks on read() while edge-tts chunks stream in."""
+
+    def __init__(self, first: bytes):
+        self._chunks: queue.Queue[bytes] = queue.Queue()
+        self._chunks.put(first)
+
+    async def fill(self, stream, on_error=None) -> None:
+        try:
+            async for chunk in stream:
+                if chunk["type"] == "audio":
+                    self._chunks.put(chunk["data"])
+        except Exception as error:
+            if on_error:
+                on_error(error)
+        finally:
+            self._chunks.put(b"")  # EOF, also on cancel, so the writer thread never blocks forever
+            await stream.aclose()
+
+    def read(self, size: int = -1) -> bytes:
+        return self._chunks.get()
+
+
+async def _first_audio(stream) -> bytes:
+    # Waiting for the first chunk keeps synthesis failures (bad voice, nothing to say) reportable.
+    async for chunk in stream:
+        if chunk["type"] == "audio":
+            return chunk["data"]
+    raise RuntimeError("No audio was received")
+
+
+class _StreamedSpeechSource(discord.AudioSource):
+    def __init__(self, source: discord.AudioSource, on_cleanup: Callable[[], None]):
         self._source = source
-        self._filename = filename
+        self._on_cleanup = on_cleanup
         self._cleaned = False
 
     @property
@@ -46,7 +75,7 @@ class _TemporaryAudioSource(discord.AudioSource):
         if not self._cleaned:
             self._cleaned = True
             self._source.cleanup()
-            Path(self._filename).unlink(missing_ok=True)
+            self._on_cleanup()
 
 
 class _GuildAudioMixer(discord.AudioSource):
@@ -172,9 +201,10 @@ class _GuildAudioMixer(discord.AudioSource):
 class DiscordGuildAudioOutput:
     """Discord adapter used only by GuildAudioCoordinator."""
 
-    def __init__(self, guild: discord.Guild):
+    def __init__(self, guild: discord.Guild, on_stream_error=None):
         self._guild = guild
         self._mixer: Optional[_GuildAudioMixer] = None
+        self._on_stream_error = on_stream_error
 
     async def ensure_connected(self, channel):
         client = self._guild.voice_client
@@ -213,14 +243,19 @@ class DiscordGuildAudioOutput:
         self._start_if_idle(client, mixer)
 
     async def start_speech(self, request, complete):
-        descriptor, filename = tempfile.mkstemp(prefix="discord-tts-", suffix=".mp3")
-        os.close(descriptor)
+        stream = edge_tts.Communicate(request.message, request.voice).stream()
         try:
-            await edge_tts.Communicate(request.message, request.voice).save(filename)
-        except Exception:
-            Path(filename).unlink(missing_ok=True)
+            pipe = _AudioPipe(await _first_audio(stream))
+        except BaseException:
+            await stream.aclose()
             raise
-        source = _TemporaryAudioSource(discord.FFmpegPCMAudio(filename), filename)
+        fill = asyncio.create_task(pipe.fill(stream, self._on_stream_error))
+        loop = asyncio.get_running_loop()
+        source = _StreamedSpeechSource(
+            discord.FFmpegPCMAudio(pipe, pipe=True, before_options="-f mp3"),
+            # cleanup can run on the audio thread, so the cancel is handed to the loop.
+            lambda: loop.call_soon_threadsafe(fill.cancel),
+        )
         try:
             client, mixer = self._active_mixer()
             mixer.add_speech(source, complete)
@@ -282,9 +317,10 @@ class GuildAudioRegistry:
         guild_id = str(guild.id)
         coordinator = self._coordinators.get(guild_id)
         if coordinator is None:
+            on_tts_error = (lambda error: self._logger.warning("TTS playback failed: %s", error)) if self._logger else None
             coordinator = GuildAudioCoordinator(
-                DiscordGuildAudioOutput(guild),
-                on_tts_error=(lambda error: self._logger.warning("TTS playback failed: %s", error)) if self._logger else None,
+                DiscordGuildAudioOutput(guild, on_stream_error=on_tts_error),
+                on_tts_error=on_tts_error,
             )
             self._coordinators[guild_id] = coordinator
         return coordinator

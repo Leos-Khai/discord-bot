@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Protocol
 
@@ -45,10 +46,28 @@ class TtsPreferences:
         self._default_voice = default_voice
 
     async def voice_for(self, guild_id: str, user_id: str) -> str:
-        return await self._store.get_tts_voice(guild_id, user_id) or self._default_voice
+        return await self.selected_voice(guild_id, user_id) or self._default_voice
+
+    async def selected_voice(self, guild_id: str, user_id: str) -> Optional[str]:
+        """The voice the user picked, or None while they are on the default."""
+        return await self._store.get_tts_voice(guild_id, user_id)
 
     async def set_voice(self, guild_id: str, user_id: str, voice: str) -> None:
         await self._store.set_tts_voice(guild_id, user_id, voice)
+
+
+def match_voices(names: list[str], query: str) -> list[str]:
+    """An exact voice ID wins; otherwise every ID containing the query, so "ryan" finds en-GB-RyanNeural."""
+    query = query.strip().casefold()
+    if not query:
+        return []
+    exact = [name for name in names if name.casefold() == query]
+    return exact or [name for name in names if query in name.casefold()]
+
+
+def speakable(message: str) -> bool:
+    """False for blank or punctuation-only text like "?" or "...", which Edge TTS returns no audio for."""
+    return any(not char.isspace() and not unicodedata.category(char).startswith("P") for char in message)
 
 
 class SpeakerIntroductions:

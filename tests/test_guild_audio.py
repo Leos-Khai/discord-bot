@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
-from guild_audio import GuildAudioCoordinator, GuildAudioRegistry, _GuildAudioMixer
+from guild_audio import GuildAudioCoordinator, GuildAudioRegistry, _AudioPipe, _GuildAudioMixer
 from guild_playback import Track
 
 
@@ -269,3 +269,17 @@ class GuildAudioRegistryTests(unittest.IsolatedAsyncioTestCase):
         guild.voice_client = None
 
         self.assertFalse(await wait)
+
+class AudioPipeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_streamed_audio_then_eof_even_when_the_stream_fails(self):
+        async def stream():
+            yield {"type": "audio", "data": b"b"}
+            yield {"type": "WordBoundary"}
+            raise RuntimeError("connection lost")
+
+        errors = []
+        pipe = _AudioPipe(b"a")
+        await pipe.fill(stream(), errors.append)
+
+        self.assertEqual([b"a", b"b", b""], [pipe.read(8192) for _ in range(3)])
+        self.assertEqual(["connection lost"], [str(error) for error in errors])
