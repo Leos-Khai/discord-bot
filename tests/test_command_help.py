@@ -113,7 +113,7 @@ class CommandHelpTests(unittest.TestCase):
             MusicCommands.remove,
             MusicCommands.volume,
             TtsCommands.tts,
-            TtsCommands.setttsvoice,
+            TtsCommands.setvoice,
             TtsCommands.listvoice,
         ):
             for parameter in command.app_command.parameters:

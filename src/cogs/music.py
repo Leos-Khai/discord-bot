@@ -1,6 +1,8 @@
 import asyncio
 import functools
+import os
 import re
+import time
 from typing import Optional
 
 import discord
@@ -52,6 +54,8 @@ class YtdlpMediaAdapter:
         options.update({"extract_flat": flat, "noplaylist": not playlist, "socket_timeout": 30})
         if format_option:
             options["format"] = format_option
+        if cookie_file := os.getenv("YOUTUBE_COOKIES_FILE"):
+            options["cookiefile"] = cookie_file
         ydl = youtube_dl.YoutubeDL(options)
         loop = asyncio.get_running_loop()
         return await asyncio.wait_for(
@@ -86,6 +90,11 @@ class YtdlpMediaAdapter:
         stream_url = data.get("url")
         if not stream_url or stream_url.startswith("file://"):
             raise RuntimeError("Could not find a playable audio source")
+        # YouTube refuses the stream with 403 until its pre-roll ad time has passed, and
+        # ffmpeg gives up on that first 403; yt-dlp reports when the stream unlocks.
+        delay = (data.get("available_at") or 0) - time.time()
+        if delay > 0:
+            await asyncio.sleep(delay)
         return Track(
             title=data.get("title") or request.title or "Unknown Title",
             stream_url=stream_url,
@@ -393,6 +402,8 @@ class MusicCommands(commands.Cog):
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         if not self.bot.user or member.id != self.bot.user.id or not before.channel or after.channel:
+            return
+        if await self.bot.guild_audio.survived_voice_drop(member.guild):
             return
         guild_id = str(member.guild.id)
         playback = self.playbacks.pop(guild_id, None)

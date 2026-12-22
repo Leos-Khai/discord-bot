@@ -167,3 +167,6 @@ cython_debug/
 /.agents
 /.codex
 /.claude
+
+# YouTube cookies
+youtube_cookies.txt
